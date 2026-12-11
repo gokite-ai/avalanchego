@@ -2,6 +2,11 @@ name: Publish to GitHub Container Registry
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_client_pair:
+        description: Publish both client images under a tag derived from the commit SHA
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -15,6 +20,8 @@ jobs:
   publish_avalanchego_ghcr_image:
     if: github.event_name == 'workflow_dispatch' || github.ref_type != 'tag' || startsWith(github.ref_name, 'v')
     runs-on: ubuntu-24.04
+    outputs:
+      docker_tag: ${{ steps.release.outputs.docker_tag }}
     permissions:
       contents: read
       packages: write
@@ -42,9 +49,13 @@ jobs:
       - name: Derive release metadata
         id: release
         shell: bash
+        env:
+          PUBLISH_CLIENT_PAIR: ${{ inputs.publish_client_pair }}
         run: |
           echo "repo_slug=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ "$PUBLISH_CLIENT_PAIR" == 'true' ]]; then
+            echo "docker_tag=kite-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             echo "docker_tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi
 
@@ -58,7 +69,12 @@ jobs:
         run: ./scripts/run_task.sh build-image
 
   publish_subnet_evm_ghcr_image:
-    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'subnet-evm/v')
+    needs: publish_avalanchego_ghcr_image
+    if: >-
+      ${{ !cancelled() &&
+          ((github.event_name == 'workflow_dispatch' && inputs.publish_client_pair &&
+            needs.publish_avalanchego_ghcr_image.result == 'success') ||
+           (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'subnet-evm/v'))) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -80,9 +96,15 @@ jobs:
       - name: Derive subnet-evm release metadata
         id: release
         shell: bash
+        env:
+          CLIENT_PAIR_TAG: ${{ needs.publish_avalanchego_ghcr_image.outputs.docker_tag }}
         run: |
           echo "repo_slug=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
-          echo "docker_tag=${GITHUB_REF_NAME#subnet-evm/}" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]]; then
+            echo "docker_tag=${CLIENT_PAIR_TAG:?missing client pair image tag}" >> "$GITHUB_OUTPUT"
+          else
+            echo "docker_tag=${GITHUB_REF_NAME#subnet-evm/}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Wait for matching avalanchego base image
         env:
